@@ -4,7 +4,7 @@ the session so it fixes the findings and ships again.
 
 ship writes `.devaccel/review.json` ({sha, branch, title}) from inside the sandbox, so the request is untrusted:
 the sha must be the tip of that work branch, and the branch a work branch. The reviewer command comes from the
-trusted project.json only (`pr.review.cmd`); it gets the diff against the base on stdin and the title in DEVACCEL_PR_TITLE (data, never an
+trusted project.json only (`pr.review.cmd`); it runs in a copy of the reviewed commit (not the checkout) and gets the diff against the base on stdin and the title in DEVACCEL_PR_TITLE (data, never an
 argument), and prints findings (one per line) or nothing. Once per branch (`.claude/state/review-<hash>.done`), so a
 finding the session disagrees with cannot loop. Any failure or timeout = no findings (never blocks a PR).
 Off unless `pr.review.cmd` is set.
@@ -13,17 +13,34 @@ Off unless `pr.review.cmd` is set.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from devaccel_common import git, load_config, trusted_root  # noqa: E402
 from devaccel_finalize import read_request  # noqa: E402  (same no-follow, bounded, consume-once reading)
+
+
+def export_commit(root: Path, sha: str, dest: Path) -> bool:
+    """The tree of `sha` into dest (git archive, extracted with the safe "data" filter: no links out, no devices)."""
+    try:
+        r = subprocess.run(["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-C", str(root),
+                            "archive", "--format=tar", sha], capture_output=True, timeout=60)
+        if r.returncode != 0:
+            return False
+        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+            t.extractall(dest, filter="data")
+        return True
+    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, TypeError):  # TypeError: a Python without filter=
+        return False
 
 
 def main() -> int:
@@ -55,16 +72,23 @@ def main() -> int:
     if done.exists() or done.is_symlink():
         return 0
     done.write_text(sha + "\n")
-    diff = git(root, "diff", mb, sha) if mb else ""
+    # --text/--no-textconv/--no-ext-diff: the branch's .gitattributes must not hide or rewrite what is reviewed
+    diff = git(root, "diff", "--no-renames", "--text", "--no-textconv", "--no-ext-diff", mb, sha) if mb else ""
     if not diff.strip():
         return 0
-    try:
+    with tempfile.TemporaryDirectory(prefix="devaccel-review-") as tmp:
+        # the reviewer runs outside the sandbox: its cwd is a copy of the reviewed commit, never the checkout the
+        # session can write (a planted config there would steer it)
+        if not export_commit(root, sha, Path(tmp)):
+            return 0
+        env = {k: v for k, v in os.environ.items() if k not in ("SANDBOX_RUNTIME", "CLAUDE_PROJECT_DIR")}
         # the title is untrusted text: passed as data (an environment variable), never as an argument
-        r = subprocess.run(cmd, input=diff, capture_output=True, text=True, cwd=root,
-                           env={**os.environ, "DEVACCEL_PR_TITLE": re.sub(r"[\x00-\x1f]", " ", title)},
-                           timeout=int(rv.get("timeout_sec") or 240))
-    except (OSError, subprocess.TimeoutExpired):
-        return 0
+        env["DEVACCEL_PR_TITLE"] = re.sub(r"[\x00-\x1f]", " ", title)
+        try:
+            r = subprocess.run(cmd, input=diff, capture_output=True, text=True, cwd=tmp, env=env,
+                               timeout=int(rv.get("timeout_sec") or 240))
+        except (OSError, subprocess.TimeoutExpired):
+            return 0
     findings = "\n".join(ln for ln in r.stdout.splitlines() if ln.strip())[:4000]
     try:  # what the reviewer said, for /devaccel-tune and benchmarks (append-only, no symlink)
         fd = os.open(state / "review.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)

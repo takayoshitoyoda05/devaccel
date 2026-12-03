@@ -1783,7 +1783,8 @@ class AsyncShipTest(ReqKit):
         Off without a cmd; DEVACCEL_PR_REVIEW=0 turns it off for a session."""
         rv = self.tmp / "reviewer"
         out = self.tmp / "rv.out"
-        rv.write_text(f'#!/bin/sh\necho "args=$#" > {out}\necho "title=$DEVACCEL_PR_TITLE" >> {out}\n'
+        rv.write_text(f'#!/bin/sh\necho "args=$#" > {out}\necho "title=$DEVACCEL_PR_TITLE" >> {out}\necho "pwd=$PWD" >> {out}\n'
+                      f'echo "app=$(cat app.py)" >> {out}\necho "sbx=$SANDBOX_RUNTIME" >> {out}\n'
                       f'grep -q "X = 5" && echo "- app.py:1 — missing registration"\n')
         rv.chmod(0o755)
         self.with_origin()
@@ -1807,7 +1808,11 @@ class AsyncShipTest(ReqKit):
         h = hook()
         self.assertEqual(json.loads(h.stdout)["decision"], "block", h.stdout + h.stderr)
         self.assertIn("missing registration", h.stdout)
-        self.assertIn("args=0", out.read_text())  # the title never becomes an argument
+        seen = out.read_text()
+        self.assertIn("args=0", seen)  # the title never becomes an argument
+        self.assertNotIn(f"pwd={self.root}", seen)  # runs in a copy of the reviewed commit, not the checkout
+        self.assertIn("app=X = 5", seen)
+        self.assertIn("sbx=\n", seen)
         self.assertFalse(req.exists())  # consumed
         req.write_text(saved)
         self.assertEqual(hook().stdout.strip(), "")  # once per branch+base
