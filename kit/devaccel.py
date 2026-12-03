@@ -36,6 +36,9 @@ HOOK_CMDS = {
     # ship returns, outside the sandbox where a process ship started would be killed)
     "finalize": 'f="$CLAUDE_PROJECT_DIR"/.devaccel/finalize.json; { [ -e "$f" ] || [ -L "$f" ]; } || exit 0; '
                 'python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/devaccel_finalize.py',
+    # pr.review (optional external reviewer): python starts only when ship left a review request
+    "review": 'f="$CLAUDE_PROJECT_DIR"/.devaccel/review.json; { [ -e "$f" ] || [ -L "$f" ]; } || exit 0; '
+              'python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/devaccel_review.py',
 }
 
 # Tool-level pieces: each contributes check stages and allow rules. Presets are lists of pieces.
@@ -307,7 +310,8 @@ def render_settings(presets: list[str]) -> dict:
             "PreToolUse": [{"matcher": "Bash", "hooks": [
                 {"type": "command", "command": HOOK_CMDS["guard"], "timeout": 10}]}],
             "PostToolUse": [{"matcher": "Bash", "hooks": [
-                {"type": "command", "command": HOOK_CMDS["finalize"], "timeout": 10}]}],
+                {"type": "command", "command": HOOK_CMDS["finalize"], "timeout": 10},
+                {"type": "command", "command": HOOK_CMDS["review"], "timeout": 300}]}],
             "Stop": [{"hooks": [
                 {"type": "command", "command": HOOK_CMDS["stop"], "timeout": 120}]}],
             # /batch units are subagents: their end is SubagentStop, not Stop
