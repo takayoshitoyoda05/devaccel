@@ -16,6 +16,7 @@ usage: python3 tests/bench/parallel/run.py --trial <trusted project, devaccel in
 from __future__ import annotations
 
 import argparse
+import os
 import datetime as dt
 import json
 import shutil
@@ -251,6 +252,9 @@ def run_arm(arm: str, trial: Path, tasks: str, heldout: Path, model: str) -> dic
                   "(部品のファイルは触らない)。\n"
                   "5. 完了通知の `parts: …` を受けて `python3 .claude/hooks/devaccel_ship.py --check --file .devaccel/ship.md "
                   "--branch feat/<名前> --units <parts のブランチ...> --paths <自分が作ったファイル...>` で統合・検査・PR。\n" + TAIL)
+    elif arm_base == "auto_brief":  # experiment: a per-repository conventions memo (BENCH_BRIEF) after the request
+        brief = Path(os.environ["BENCH_BRIEF"]).read_text(encoding="utf-8").strip()
+        prompt = tasks + "\n参考: このリポジトリの慣習(事前に調べたメモ。行番号は目安)\n" + brief + "\n" + TAIL
     elif arm_base == "auto_nodesign":  # baseline for loosely worded requests: no design doc
         prompt = tasks + "\n設計書は書かずに、そのまま進めて。\n" + TAIL
     elif arm_base == "auto_design":  # the proposal under test: a design doc with acceptance criteria first
