@@ -1784,7 +1784,7 @@ class AsyncShipTest(ReqKit):
         rv = self.tmp / "reviewer"
         out = self.tmp / "rv.out"
         rv.write_text(f'#!/bin/sh\necho "args=$#" > {out}\necho "title=$DEVACCEL_PR_TITLE" >> {out}\necho "pwd=$PWD" >> {out}\n'
-                      f'echo "app=$(cat app.py)" >> {out}\necho "sbx=$SANDBOX_RUNTIME" >> {out}\n'
+                      f'echo "app=$(cat "$DEVACCEL_REVIEW_TREE"/app.py)" >> {out}\necho "cwd=$(ls -A | wc -l)" >> {out}\necho "sbx=$SANDBOX_RUNTIME" >> {out}\n'
                       f'grep -q "X = 5" && echo "- app.py:1 — missing registration"\n')
         rv.chmod(0o755)
         self.with_origin()
@@ -1811,7 +1811,8 @@ class AsyncShipTest(ReqKit):
         seen = out.read_text()
         self.assertIn("args=0", seen)  # the title never becomes an argument
         self.assertNotIn(f"pwd={self.root}", seen)  # runs in a copy of the reviewed commit, not the checkout
-        self.assertIn("app=X = 5", seen)
+        self.assertIn("app=X = 5", seen)  # the reviewed commit, as data
+        self.assertIn("cwd=0", seen)  # an empty cwd
         self.assertIn("sbx=\n", seen)
         self.assertFalse(req.exists())  # consumed
         req.write_text(saved)

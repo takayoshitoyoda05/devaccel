@@ -4,7 +4,8 @@ the session so it fixes the findings and ships again.
 
 ship writes `.devaccel/review.json` ({sha, branch, title}) from inside the sandbox, so the request is untrusted:
 the sha must be the tip of that work branch, and the branch a work branch. The reviewer command comes from the
-trusted project.json only (`pr.review.cmd`); it runs in a copy of the reviewed commit (not the checkout) and gets the diff against the base on stdin and the title in DEVACCEL_PR_TITLE (data, never an
+trusted project.json only (`pr.review.cmd`); it runs in an empty directory, gets a copy of the reviewed commit as data in DEVACCEL_REVIEW_TREE (not the
+checkout; never a source of its settings) and the diff against the base on stdin and the title in DEVACCEL_PR_TITLE (data, never an
 argument), and prints findings (one per line) or nothing. Once per branch (`.claude/state/review-<hash>.done`), so a
 finding the session disagrees with cannot loop. Any failure or timeout = no findings (never blocks a PR).
 Off unless `pr.review.cmd` is set.
@@ -77,15 +78,20 @@ def main() -> int:
     if not diff.strip():
         return 0
     with tempfile.TemporaryDirectory(prefix="devaccel-review-") as tmp:
-        # the reviewer runs outside the sandbox: its cwd is a copy of the reviewed commit, never the checkout the
-        # session can write (a planted config there would steer it)
-        if not export_commit(root, sha, Path(tmp)):
+        # the reviewer runs outside the sandbox, so nothing the session wrote may be its cwd or its config: the cwd
+        # is an empty directory; a copy of the reviewed commit is handed over as data (DEVACCEL_REVIEW_TREE) for a
+        # reviewer that reads files, and that reviewer must treat it as content, never load settings from it
+        cwd, tree = Path(tmp) / "cwd", Path(tmp) / "tree"
+        cwd.mkdir()
+        tree.mkdir()
+        if not export_commit(root, sha, tree):
             return 0
         env = {k: v for k, v in os.environ.items() if k not in ("SANDBOX_RUNTIME", "CLAUDE_PROJECT_DIR")}
+        env["DEVACCEL_REVIEW_TREE"] = str(tree)
         # the title is untrusted text: passed as data (an environment variable), never as an argument
         env["DEVACCEL_PR_TITLE"] = re.sub(r"[\x00-\x1f]", " ", title)
         try:
-            r = subprocess.run(cmd, input=diff, capture_output=True, text=True, cwd=tmp, env=env,
+            r = subprocess.run(cmd, input=diff, capture_output=True, text=True, cwd=cwd, env=env,
                                timeout=int(rv.get("timeout_sec") or 240))
         except (OSError, subprocess.TimeoutExpired):
             return 0
