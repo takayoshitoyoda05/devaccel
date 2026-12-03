@@ -669,7 +669,8 @@ def main() -> int:
     def launch(u: dict) -> None:
         u["t"] = time.time()
         if u.get("fallback") and "base" not in u:  # an external unit: where to restart from if it errors
-            u["base"] = git(u["wt"], "rev-parse", "HEAD").strip()
+            r = subprocess.run([*unit_git(u["wt"]), "rev-parse", "HEAD"], capture_output=True, text=True)
+            u["base"] = r.stdout.strip() if r.returncode == 0 else ""
         try:
             u["p"] = subprocess.Popen(u["cmd"], cwd=u["wt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       stdin=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
@@ -687,14 +688,24 @@ def main() -> int:
                                                 start_new_session=True)
         running.append(u)
 
+    def unit_git(wt: Path) -> list[str]:
+        """git on a unit's tree through our own git dir (the tree's .git file and config are the unit's to write)."""
+        return ["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false",
+                "--git-dir", str(root / ".git" / "worktrees" / wt.name), "--work-tree", str(wt)]
+
     def reset_unit(u: dict) -> bool:
-        """Put an external unit's tree back to where it started (its commits and files go)."""
+        """Put an external unit's tree back to where it started (its commits and files go). Its leftover processes
+        are stopped first, so nothing changes the tree after the reset."""
+        try:
+            os.killpg(u["p"].pid, 9)
+        except OSError:
+            pass
         base = u.get("base") or ""
         if not re.fullmatch(r"[0-9a-f]{40}", base):
             return False
-        r1 = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(u["wt"]), "reset", "-q", "--hard",
-                             base], capture_output=True)
-        r2 = subprocess.run(["git", "-C", str(u["wt"]), "clean", "-qfd"], capture_output=True)
+        g = unit_git(u["wt"])
+        r1 = subprocess.run([*g, "reset", "-q", "--hard", base], capture_output=True, cwd=u["wt"])
+        r2 = subprocess.run([*g, "clean", "-qfd"], capture_output=True, cwd=u["wt"])
         return r1.returncode == 0 and r2.returncode == 0
 
     def tester_done(u: dict, wait: float = 0) -> None:
@@ -778,7 +789,7 @@ def main() -> int:
                     # the external writer did not get to an answer (blocked, out of quota, stopped): the same
                     # item runs on claude from where it started, once
                     print(f"warning: unit {u['i']}: external unit failed "
-                          f"({' '.join(str(u['json'].get('result', '')).split())[:120]}); running it on claude",
+                          f"({clean(' '.join(str(u['json'].get('result', '')).split())[:120])}); running it on claude",
                           flush=True)
                     u["cmd"], u["fallback"] = u["fallback"], None
                     launch(u)
