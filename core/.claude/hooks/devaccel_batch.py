@@ -668,6 +668,8 @@ def main() -> int:
 
     def launch(u: dict) -> None:
         u["t"] = time.time()
+        if u.get("fallback") and "base" not in u:  # an external unit: where to restart from if it errors
+            u["base"] = git(u["wt"], "rev-parse", "HEAD").strip()
         try:
             u["p"] = subprocess.Popen(u["cmd"], cwd=u["wt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       stdin=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
@@ -684,6 +686,16 @@ def main() -> int:
                                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, env=env,
                                                 start_new_session=True)
         running.append(u)
+
+    def reset_unit(u: dict) -> bool:
+        """Put an external unit's tree back to where it started (its commits and files go)."""
+        base = u.get("base") or ""
+        if not re.fullmatch(r"[0-9a-f]{40}", base):
+            return False
+        r1 = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(u["wt"]), "reset", "-q", "--hard",
+                             base], capture_output=True)
+        r2 = subprocess.run(["git", "-C", str(u["wt"]), "clean", "-qfd"], capture_output=True)
+        return r1.returncode == 0 and r2.returncode == 0
 
     def tester_done(u: dict, wait: float = 0) -> None:
         """Once the tester has exited: release the implementer's gate and fingerprint the spec tests (the
@@ -761,6 +773,16 @@ def main() -> int:
                 except ValueError:
                     u["json"] = {"is_error": True, "result": (out + err)[-300:]}
                 running.remove(u)
+                if (u.get("fallback") and u["json"].get("is_error") and not u.get("timed_out")
+                        and u["i"] not in won and reset_unit(u)):
+                    # the external writer did not get to an answer (blocked, out of quota, stopped): the same
+                    # item runs on claude from where it started, once
+                    print(f"warning: unit {u['i']}: external unit failed "
+                          f"({' '.join(str(u['json'].get('result', '')).split())[:120]}); running it on claude",
+                          flush=True)
+                    u["cmd"], u["fallback"] = u["fallback"], None
+                    launch(u)
+                    continue
                 if u.get("timed_out"):
                     u["status"] = f"timeout ({a.unit_timeout}s)"
                     done.append(u)

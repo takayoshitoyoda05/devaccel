@@ -2214,6 +2214,32 @@ class R18BatchEndToEndTest(R6ShipTest):
         self.assertEqual(sh(self.root, "git", "worktree", "list").stdout.count("\n"), 1)  # worktrees removed
         self.assertEqual(sh(self.root, "git", "branch", "--list", "unit/*").stdout.strip(), "")
 
+    def test_BATCH_EXTERNAL_failed_external_unit_reruns_on_claude(self):
+        """BATCH-EXTERNAL: an external unit that errors (blocked, out of quota) leaves nothing behind: its tree is
+        put back to where it started and the same item runs on claude."""
+        import shutil
+        if not shutil.which("bwrap"):
+            self.skipTest("bwrap not installed")
+        self.with_origin()
+        (self.bin / "claude").write_text(self.STUB)
+        (self.bin / "claude").chmod(0o755)
+        ext = self.tmp / "ext-unit"
+        ext.write_text('#!/bin/sh\necho "JUNK = 1" > junk_mod.py\ngit add -A\n'
+                       'git -c user.name=u -c user.email=u@x commit -qm junk\necho "LEFT = 1" > left.py\n'
+                       'echo \'{"result": "BLOCKED: quota", "is_error": true, "total_cost_usd": 0}\'\nexit 1\n')
+        ext.chmod(0o755)
+        self.set_cfg({"parallel": {"external": {"cmd": [str(ext)], "units": 1}}})
+        sh(self.root, "git", "push", "-q", "origin", "HEAD:refs/heads/main")
+        tasks = self.tmp / "tasks.md"
+        tasks.write_text("1. GOODTASK: `a_mod.py` を作る。\n"
+                         "2. BADTASK: `c_mod.py` を作る。テストは不要。" + "x" * 80 + "\n")
+        r, _log = self.land(str(tasks), "--branch", "batch/t", script="devaccel_batch.py")
+        self.assertIn("external unit failed", r.stdout, r.stdout + r.stderr)
+        files = sh(self.root, "git", "ls-tree", "-r", "--name-only", "batch/t").stdout.split()
+        self.assertIn("a_mod.py", files)  # claude's answer for the same item
+        self.assertNotIn("junk_mod.py", files)
+        self.assertNotIn("left.py", files)
+
     def test_BATCH_DEPS_items_naming_another_items_file_are_refused(self):
         """BATCH-DEPS: an item that names a file/module another item creates cannot be built in parallel (its
         worktree starts without it); the batch stops before starting any unit."""
