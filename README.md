@@ -50,7 +50,7 @@ Claude Code に入れて使う、プロジェクトごとのキットです(Pyth
 ## 導入と更新
 
 ```bash
-git clone https://github.com/takayoshitoyoda05/devaccel ~/devaccel && cd ~/devaccel && git checkout v0.15.8   # タグで固定
+git clone https://github.com/takayoshitoyoda05/devaccel ~/devaccel && cd ~/devaccel && git checkout v0.15.9   # タグで固定
 cd /path/to/project            # git リポジトリのルート
 ~/devaccel/install.sh          # 導入(既存ファイルは上書きしない)
 claude                         # 起動して信頼ダイアログを承認(必須・1 台 1 回)→ /devaccel-setup
@@ -103,6 +103,9 @@ git add -A && git commit       # .claude/ ごとコミット → 他の人は cl
    - 衝突・失敗した PR は理由つきで `needs-human` に落とし、通った PR を squash merge します。検証した木とマージ後の木は同じで、途中で base が動いたら止まります。
    - `--merge` なしなら検証と降格だけ、`--dry-run` なら何も変えません。落ちた PR は、その作業ツリーで `git merge origin/main` → push → devaccel-pr をやり直せば直ります(force push は要りません)。
 4. **自動マージ(任意)**: `.claude/project.json` で `"parallel": {"auto_merge": true}` にすると、`evidence-ok` を自動でマージします。GitHub 側で auto-merge を許可し、`check` ワークフローを必須チェックにしたブランチ保護が必要です。最初は off のまま振り分けの精度を見て、evidence-ok のリバートが出ない期間が続いてから入れてください。
+
+5. **外部のレビュー(任意)**: `.claude/project.json` に `"pr": {"review": {"cmd": ["<レビューのコマンド>"]}}` と書くと、ship が PR を作った直後に、PostToolUse のフック(サンドボックスの外)がそのコマンドを空のディレクトリで 1 回だけ動かします(見せるコミットの写しは `DEVACCEL_REVIEW_TREE` で渡します。読むだけにし、設定として読み込まないでください)。差分は標準入力に、題は環境変数 `DEVACCEL_PR_TITLE` に入ります。指摘(1 行 1 件)は作業中のセッションに返り、セッションは正しいものだけ直して同じ ship で出し直します。ブランチと分岐元の組ごとに 1 回だけで、失敗・時間切れ(`timeout_sec`、既定 240)のときは何も返さず、PR を止めません。言ったことは `.claude/state/review.log` に残ります。セッション単位で止めるには `DEVACCEL_PR_REVIEW=0` を設定します。
+   - 例: taka-plugins の gemini プラグインの `scripts/devaccel-review.py`(Gemini が「新しく足した要素が、同じ種類の既存の要素と同じ場所に足されているか」を照合します)。click に引数を足す課題(auto_med、各 4 本)では、隠れた不具合(ディレクトリ専用の指定で、まだ無いパスまで拡張子の検査で弾く)がレビューなしで 4/4 に残り、レビューありで 0/4 になりました。代わりに 1 機能あたり約 130 秒延びます。盲検の採点はどちらも 9 前後で、この差は採点では見えませんでした。
 
 **push の規則**: push できるのは、作業ブランチから origin の同名ブランチへだけです。main/master・デフォルトブランチ・force・他のリモートへは押せません。
 - シェルの `git push origin HEAD` は guard が、`devaccel_ship.py` の push はスクリプト自身が、同じ規則で調べます。

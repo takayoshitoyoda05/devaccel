@@ -1777,6 +1777,49 @@ class AsyncShipTest(ReqKit):
         self.set_cfg({"pr": {"auto": False}}, commit=False)
         self.assertIsNone(self.gv("scripts/check.sh fast"))
 
+    def test_SHIP12_pr_review_hands_findings_back_once(self):
+        """pr.review: after a ship, the PostToolUse hook runs the reviewer from project.json on the diff (title as
+        data in DEVACCEL_PR_TITLE, never an argument) and hands findings back as a block, once per branch+base.
+        Off without a cmd; DEVACCEL_PR_REVIEW=0 turns it off for a session."""
+        rv = self.tmp / "reviewer"
+        out = self.tmp / "rv.out"
+        rv.write_text(f'#!/bin/sh\necho "args=$#" > {out}\necho "title=$DEVACCEL_PR_TITLE" >> {out}\necho "pwd=$PWD" >> {out}\n'
+                      f'echo "app=$(cat "$DEVACCEL_REVIEW_TREE"/app.py)" >> {out}\necho "cwd=$(ls -A | wc -l)" >> {out}\necho "sbx=$SANDBOX_RUNTIME" >> {out}\n'
+                      f'grep -q "X = 5" && echo "- app.py:1 — missing registration"\n')
+        rv.chmod(0o755)
+        self.with_origin()
+        self.set_cfg({"pr": {"auto": True, "review": {"cmd": [str(rv)]}}})
+        sh(self.root, "git", "push", "-q", "origin", "HEAD:refs/heads/main")
+        sh(self.root, "git", "checkout", "-qb", "feat")
+        (self.root / "app.py").write_text("X = 5\n")
+        r, env, _log = self.ship()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        req = self.root / ".devaccel/review.json"
+        self.assertTrue(req.exists())
+        e = {k: v for k, v in env.items() if k != "SANDBOX_RUNTIME"} | {"CLAUDE_PROJECT_DIR": str(self.root)}
+
+        def hook(extra=None):
+            return sh(self.root, "python3", ".claude/hooks/devaccel_review.py", env=e | (extra or {}),
+                      stdin=json.dumps({"cwd": str(self.root), "tool_name": "Bash"}))
+        saved = req.read_text()
+        h = hook({"DEVACCEL_PR_REVIEW": "0"})
+        self.assertEqual(h.stdout.strip(), "")
+        req.write_text(saved)
+        h = hook()
+        self.assertEqual(json.loads(h.stdout)["decision"], "block", h.stdout + h.stderr)
+        self.assertIn("missing registration", h.stdout)
+        seen = out.read_text()
+        self.assertIn("args=0", seen)  # the title never becomes an argument
+        self.assertNotIn(f"pwd={self.root}", seen)  # runs in a copy of the reviewed commit, not the checkout
+        self.assertIn("app=X = 5", seen)  # the reviewed commit, as data
+        self.assertIn("cwd=0", seen)  # an empty cwd
+        self.assertIn("sbx=\n", seen)
+        self.assertFalse(req.exists())  # consumed
+        req.write_text(saved)
+        self.assertEqual(hook().stdout.strip(), "")  # once per branch+base
+        log = (self.root / ".claude/state/review.log").read_text()
+        self.assertIn("missing registration", log)
+
     def test_SHIP10_settings_wire_the_finalize_hook(self):
         post = json.loads((self.root / ".claude/settings.json").read_text())["hooks"]["PostToolUse"]
         self.assertIn("devaccel_finalize.py", json.dumps(post))
@@ -2004,6 +2047,38 @@ class R12SingleDecisionTest(ReqKit):
         out = r.stdout.strip()
         self.assertEqual(len(out.splitlines()), 1, out)
         self.assertEqual(json.loads(out).get("decision"), "block")
+
+
+class ExternalUnitsTest(unittest.TestCase):
+    def test_BATCH_EXTERNAL_units_only_from_project_json(self):
+        """parallel.external: off unless project.json names a cmd; N shortest items, never the strong one;
+        an env var alone never turns it on; a non-executable cmd or a failing --count falls back to claude."""
+        sys.path.insert(0, str(KIT / "core/.claude/hooks"))
+        import devaccel_batch as b
+        items = ["1. " + "x" * 50, "2. " + "x" * 10, "3. " + "x" * 30, "4. " + "x" * 90]
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "unit"
+            exe.write_text("#!/bin/sh\n[ \"$1\" = --count ] && echo 2\n")
+            exe.chmod(0o755)
+            old = os.environ.pop("DEVACCEL_EXTERNAL_UNITS", None)
+            try:
+                self.assertEqual(b.pick_external({"parallel": {}}, items, set()), (set(), []))
+                os.environ["DEVACCEL_EXTERNAL_UNITS"] = "3"
+                self.assertEqual(b.pick_external({"parallel": {}}, items, set()), (set(), []))  # env alone: off
+                del os.environ["DEVACCEL_EXTERNAL_UNITS"]
+                cfg = {"parallel": {"external": {"cmd": [str(exe)], "units": 2}}}
+                self.assertEqual(b.pick_external(cfg, items, set())[0], {2, 3})
+                self.assertEqual(b.pick_external(cfg, items, {2})[0], {3, 1})  # the strong item stays on claude
+                cfg["parallel"]["external"]["units"] = "auto"
+                self.assertEqual(b.pick_external(cfg, items, set())[0], {2, 3})  # from `cmd --count 4`
+                exe.write_text("#!/bin/sh\nexit 3\n")
+                self.assertEqual(b.pick_external(cfg, items, set())[0], set())  # --count failed
+                exe.chmod(0o644)
+                cfg["parallel"]["external"]["units"] = 1
+                self.assertEqual(b.pick_external(cfg, items, set())[0], set())  # not executable
+            finally:
+                if old is not None:
+                    os.environ["DEVACCEL_EXTERNAL_UNITS"] = old
 
 
 class R13JobsPlanTest(unittest.TestCase):

@@ -28,8 +28,8 @@ REQUEST = ".devaccel/finalize.json"
 MAX = 16384
 
 
-def read_request(root: Path) -> dict | None:
-    """Read and remove .devaccel/finalize.json, relative to a directory fd opened without following links:
+def read_request(root: Path, name: str = "finalize.json") -> dict | None:
+    """Read and remove .devaccel/<name> (finalize.json; review.json for devaccel_review), relative to a directory fd opened without following links:
     no symlink at either level, regular files only (a FIFO would hang the hook), bounded size."""
     import stat
     try:
@@ -38,15 +38,15 @@ def read_request(root: Path) -> dict | None:
         return None
     try:
         try:
-            fd = os.open("finalize.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
         except OSError:
             try:
-                os.unlink("finalize.json", dir_fd=dfd)  # e.g. a planted symlink: drop it, read nothing
+                os.unlink(name, dir_fd=dfd)  # e.g. a planted symlink: drop it, read nothing
             except OSError:
                 pass
             return None
         try:
-            os.unlink("finalize.json", dir_fd=dfd)  # consumed, valid or not
+            os.unlink(name, dir_fd=dfd)  # consumed, valid or not
         except OSError:
             pass
         with os.fdopen(fd, "rb") as f:

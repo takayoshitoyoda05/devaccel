@@ -175,6 +175,7 @@ def main() -> int:
         rc = ship_async(root, a, title, notes, head, pre, fast_check, fast_failed, t)
         if rc is not None:
             if rc == 0:
+                request_review(root, cfg, a, title, head)
                 cleanup_notes(root, a)
             return rc
     # check.sh fast (working tree) and the evidence (check.sh full on a snapshot of HEAD) run side by side;
@@ -212,11 +213,22 @@ def main() -> int:
         fast, redo = None, []
         rc = open_pr(root, title, notes, False, units=max(1, len(merged)), before_publish=wait_push, fetched=fetched)
     if rc == 0:  # used: a later ship must never reuse these notes (a failed Write would ship stale ones)
+        request_review(root, cfg, a, title, head)
         cleanup_notes(root, a)
         for b in dict.fromkeys(x for x in a.units if x.startswith("unit/")):  # shipped parts: no longer needed
             if sh(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", "HEAD").returncode == 0:
                 sh(root, "branch", "-q", "-D", b)
     return rc
+
+
+def request_review(root: Path, cfg: dict, a, title: str, head: str) -> None:
+    """pr.review (an external reviewer, e.g. the gemini plugin's devaccel-review.py): ask the PostToolUse review
+    hook to review this push. It runs outside the sandbox (network) and hands findings back to the session once per
+    branch. Single-feature ships only (the units of a fan-out are not reviewed here)."""
+    if not (cfg.get("pr") or {}).get("review") or a.units:
+        return
+    sha = git(root, "rev-parse", "HEAD").strip()
+    write_nofollow(root / ".devaccel" / "review.json", json.dumps({"sha": sha, "branch": head, "title": title}))
 
 
 def early_fix(root: Path, title: str, head: str, pre: str, sha: str) -> tuple[str, bool]:

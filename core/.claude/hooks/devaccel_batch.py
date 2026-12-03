@@ -330,6 +330,37 @@ def cleanup(root: Path, units: list[dict], keep: bool, branches: bool = False) -
                         *[u["tester"]["branch"] for u in units if u.get("tester")]], capture_output=True)
 
 
+def pick_external(cfg: dict, items: list[str], strong: set[int]) -> tuple[set[int], list[str]]:
+    """Items written by an external unit command instead of `claude -p` (project.json `parallel.external`; off
+    unless configured there — an environment variable alone never turns it on, since the command may send the
+    task to another service). {"cmd": ["~/path/unit", ...], "units": N | "auto"}: the command runs in the unit's
+    worktree with the prompt as its last argument and prints `claude -p --output-format json`-shaped JSON; the
+    unit is then settled and re-checked exactly like a claude unit. "auto" asks `cmd --count <items>` for N.
+    The N shortest items go external (the slowest unit sets the wall clock); the strong item never does.
+    DEVACCEL_EXTERNAL_UNITS overrides N (only when a cmd is configured). A missing or failing cmd -> none."""
+    ext = cfg["parallel"].get("external") or {}
+    cmd = [os.path.expanduser(str(x)) for x in (ext.get("cmd") or [])]
+    if not cmd:
+        return set(), []
+    units = os.environ.get("DEVACCEL_EXTERNAL_UNITS") or ext.get("units") or 0
+    if units == "auto":
+        try:
+            r = subprocess.run([*cmd, "--count", str(len(items))], capture_output=True, text=True, timeout=60)
+            units = int(r.stdout.strip().splitlines()[-1])
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            print("warning: parallel.external --count failed; all units run on claude", flush=True)
+            units = 0
+    try:
+        n = max(0, int(units))
+    except (TypeError, ValueError):
+        n = 0
+    if n and not os.access(cmd[0], os.X_OK):
+        print(f"warning: parallel.external cmd {cmd[0]} is not executable; all units run on claude", flush=True)
+        return set(), []
+    order = sorted((i for i in range(1, len(items) + 1) if i not in strong), key=lambda i: len(items[i - 1]))
+    return set(order[:n]), cmd
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("tasks", type=Path)
@@ -418,6 +449,9 @@ def main() -> int:
     dual = bool(cfg["parallel"].get("dual_track"))
     strong = set(sorted(range(1, len(items) + 1), key=lambda n: -len(items[n - 1]))[: max(0, a.strong or int(cfg["parallel"].get("strong") or 0))])
     warming: list[subprocess.Popen] = []
+    ext_items, ext_cmd = pick_external(cfg, items, strong)
+    if ext_items:
+        print(f"external ({Path(ext_cmd[0]).name}): unit(s) {', '.join(map(str, sorted(ext_items)))}", flush=True)
 
     def warm_env(wt: Path) -> None:
         """Build the unit's .venv while its claude starts and thinks (measured 5-6 s at its first pytest). The
@@ -473,6 +507,9 @@ def main() -> int:
                "--tools", "Read", "Edit", "Write", "Bash", "Grep", "Glob", "--disable-slash-commands",
                "--append-system-prompt", rules.strip(),
                "--max-turns", str(a.max_turns), "--output-format", "json", "--permission-mode", "acceptEdits"]
+        fallback = None
+        if i in ext_items:  # parallel.external (e.g. the gemini plugin's devaccel-unit.py): same settle/check
+            fallback, cmd = cmd, [*ext_cmd, prompt + "\n\n" + rules.strip()]
         for k in range(1, copies + 1):  # --hedge: the same task in k worktrees; the first to pass the gate wins
             tag = f"{slug}-{i}" + (f"h{k}" if copies > 1 else "")
             br, wt = f"unit/{tag}", root / ".claude" / "worktrees" / tag
@@ -484,7 +521,7 @@ def main() -> int:
             warm_env(wt)
             if example_ids(it):  # the unit's own gate checks these at Stop (feedback); settle re-checks (authority)
                 write_nofollow(wt / ".devaccel" / "expected-ids", "\n".join(example_ids(it)) + "\n")
-            u = {"i": i, "k": k, "branch": br, "wt": wt, "cmd": cmd}
+            u = {"i": i, "k": k, "branch": br, "wt": wt, "cmd": cmd, "fallback": fallback}
             if tester:
                 # the tester works in its OWN worktree (the implementer can't touch its files); its tests are copied
                 # into the implementer's tree when it exits, and fingerprinted at that moment
@@ -631,8 +668,17 @@ def main() -> int:
 
     def launch(u: dict) -> None:
         u["t"] = time.time()
-        u["p"] = subprocess.Popen(u["cmd"], cwd=u["wt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  stdin=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
+        try:
+            u["p"] = subprocess.Popen(u["cmd"], cwd=u["wt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      stdin=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
+        except OSError as e:  # an external unit command that cannot start: this unit runs on claude instead
+            if not u.get("fallback"):
+                raise
+            print(f"warning: unit {u['i']}: external command failed to start ({e.strerror}); running it on claude",
+                  flush=True)
+            u["cmd"], u["fallback"] = u["fallback"], None
+            u["p"] = subprocess.Popen(u["cmd"], cwd=u["wt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      stdin=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
         if u.get("tester"):
             u["tester"]["p"] = subprocess.Popen(u["tester"]["cmd"], cwd=u["tester"]["wt"], stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, env=env,
